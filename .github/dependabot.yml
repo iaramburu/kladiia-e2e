@@ -1,0 +1,16 @@
+# Updates of the dependencies, one pull request a week (security fixes come as soon as they are published).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+  # the services of the throwaway environment
+  - package-ecosystem: docker-compose
+    directory: /env
+    schedule: { interval: weekly }
+  - package-ecosystem: docker
+    directory: /env/postgres
+    schedule: { interval: weekly }

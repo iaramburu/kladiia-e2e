@@ -1,0 +1,47 @@
+# The proxy of the throwaway environment: Keycloak is published through each site as in production, with certificates of its own.
+(keycloak_proxy) {
+	@keycloak path /realms/kladiia/.well-known/openid-configuration /realms/kladiia/protocol/openid-connect/auth /realms/kladiia/protocol/openid-connect/token /realms/kladiia/protocol/openid-connect/logout /realms/kladiia/protocol/openid-connect/logout/* /realms/kladiia/protocol/openid-connect/certs /realms/kladiia/login-actions/* /resources/*
+	handle @keycloak {
+		reverse_proxy keycloak:8080
+	}
+	@keycloakDevices {
+		method GET
+		path /realms/kladiia/account/sessions/devices
+	}
+	handle @keycloakDevices {
+		reverse_proxy keycloak:8080
+	}
+	@keycloakElse path /realms/*
+	handle @keycloakElse {
+		respond 404
+	}
+}
+
+app.e2e.test {
+	tls internal
+	import keycloak_proxy
+	handle {
+		reverse_proxy frontend:3000
+	}
+}
+
+admin.e2e.test {
+	tls internal
+	import keycloak_proxy
+	handle {
+		reverse_proxy admin:3001
+	}
+}
+
+# the public web is on the domain itself, as in production: the API allows the sites by their origin
+e2e.test {
+	tls internal
+	reverse_proxy web:3002
+}
+
+api.e2e.test {
+	tls internal
+	@internal path /internal/*
+	respond @internal 404
+	reverse_proxy backend:8080
+}

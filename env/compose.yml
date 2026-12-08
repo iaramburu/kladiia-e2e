@@ -1,0 +1,141 @@
+# The throwaway Kladiia that the tests run against: made for one run and destroyed after it. Nothing here can reach production:
+# the only names are *.e2e.test, which exist inside this network and, for the browser of the tests, on 127.0.0.1.
+name: kladiia-e2e
+services:
+  proxy:
+    image: caddy:2-alpine
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
+    ports: ["127.0.0.1:${E2E_HTTPS_PORT:-8443}:443"]
+
+  postgres:
+    build: ./postgres
+    image: kladiia-e2e-postgres:local
+    environment:
+      POSTGRES_USER: kladiia
+      POSTGRES_PASSWORD: ${E2E_SECRET:?}
+      POSTGRES_DB: kladiia
+      APP_DB_PASSWORD: ${E2E_SECRET:?}
+      KEYCLOAK_DB_PASSWORD: ${E2E_SECRET:?}
+    volumes: ["${BACKEND_DIR:?}/deploy/postgres/init-roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro", "./.clock:/clock:ro"]
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "kladiia"], interval: 2s, retries: 60 }
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--requirepass", "${E2E_SECRET:?}"]
+
+  mailpit:
+    image: axllent/mailpit:v1.34.0
+    ports: ["127.0.0.1:${E2E_MAIL_PORT:-18025}:8025"]
+
+  keycloak:
+    build: ${BACKEND_DIR:?}/deploy/keycloak/mfa-extension
+    # as in production: it ends itself after a restore of the databases and is started again
+    restart: unless-stopped
+    entrypoint: ["bash", "/opt/kladiia/restart-on-restore.sh"]
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: e2e-admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${E2E_SECRET:?}
+      KC_HOSTNAME_STRICT: "false"
+      KC_PROXY_HEADERS: xforwarded
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${E2E_SECRET:?}
+    ports: ["127.0.0.1:${E2E_KEYCLOAK_PORT:-18180}:8080"]
+    volumes:
+      - ${BACKEND_DIR:?}/deploy/keycloak/kladiia-realm.json:/opt/keycloak/data/import/kladiia-realm.json:ro
+      - ${BACKEND_DIR:?}/deploy/keycloak/theme:/opt/keycloak/themes/kladiia:ro
+      - ${BACKEND_DIR:?}/deploy/keycloak/theme-admin:/opt/keycloak/themes/kladiia-admin:ro
+      - ${BACKEND_DIR:?}/deploy/keycloak/password-blacklists:/opt/keycloak/data/password-blacklists:ro
+      - ${BACKEND_DIR:?}/deploy/keycloak/restart-on-restore.sh:/opt/kladiia/restart-on-restore.sh:ro
+      - backup_control:/control:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # The same program that configures the realm on the server (run once by scripts/env.mjs)
+  operations:
+    profiles: [tools]
+    build: ${BACKEND_DIR:?}/deploy/operations
+    network_mode: "service:keycloak"
+    environment:
+      KC_URL: http://127.0.0.1:8080
+      KC_ADMIN: e2e-admin
+      KC_ADMIN_PASSWORD: ${E2E_SECRET:?}
+      IAM_CLIENT_SECRET: ${E2E_SECRET:?}
+      MACROS_CLIENT_SECRET: ${E2E_SECRET:?}
+      APP_HOST: app.e2e.test
+      ADMIN_HOST: admin.e2e.test
+      GRAFANA_HOST: grafana.e2e.test
+      WEBAUTHN_RP_ID: e2e.test
+      MAIL_HOST: mailpit
+      MAIL_PORT: "1025"
+      MAIL_SECURITY: none
+      MAIL_FROM: no-reply@e2e.test
+
+  backend:
+    restart: unless-stopped
+    image: ghcr.io/${IMAGE_OWNER:-iaramburu}/kladiia-backend:${BACKEND_TAG:-e2e-main}
+    environment:
+      DOMAIN: e2e.test
+      DB_PASSWORD: ${E2E_SECRET:?}
+      REDIS_PASSWORD: ${E2E_SECRET:?}
+      KLADIIA_ERASED_EMAIL_KEY: ${E2E_SECRET:?}
+      KLADIIA_IAM_CLIENT_SECRET: ${E2E_SECRET:?}
+      KLADIIA_MACROS_CLIENT_SECRET: ${E2E_SECRET:?}
+      # the AI provider is a stand-in (fakeai) with canned answers: no real key may ever be here
+      SPRING_AI_ANTHROPIC_BASE_URL: http://fakeai:8089
+      ANTHROPIC_API_KEY: e2e-fake-key-not-real
+      OPENAI_API_KEY: unset
+      MANAGEMENT_TRACING_EXPORT_OTLP_ENABLED: "false"
+      # the time-based rules are tested by moving the clock: the seconds that it is ahead are written by the tests in ./.clock/offset (src/data/clock.ts)
+      KLADIIA_CLOCK_OFFSET_FILE: /clock/offset
+      # and the nightly purges run every few seconds, so that a test does not wait for the night
+      KLADIIA_RETENTION_CRON: "*/5 * * * * *"
+    volumes: ["backup_control:/control", "./.clock:/clock:ro"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_started }
+      fakeai: { condition: service_started }
+
+  fakeai:
+    image: node:22-alpine
+    command: ["node", "/app/server.mjs"]
+    volumes: ["./fakeai:/app:ro"]
+    ports: ["127.0.0.1:${E2E_FAKEAI_PORT:-18089}:8089"]
+
+  # The encrypted copies of the databases (the service of production), into a folder of the environment instead of Google Drive: BACKUP_TARGET takes any remote of rclone.
+  backup:
+    build:
+      context: ${BACKEND_DIR:?}/deploy/operations
+      target: backup
+    environment:
+      PGHOST: postgres
+      PGUSER: kladiia
+      PGPASSWORD: ${E2E_SECRET:?}
+      BACKUP_TARGET: ${E2E_BACKUP_TARGET:-/backups}
+      BACKUP_PASSWORD: ${E2E_SECRET:?}
+      RCLONE_CONFIG: /config/rclone.conf
+      BACKUP_CONTROL: /control
+      KEYCLOAK_URL: http://keycloak:8080
+      BACKUP_RESTORE_DELAY_MINUTES: "1"
+      ADMIN_HOST: admin.e2e.test
+      MAIL_HOST: mailpit
+      MAIL_PORT: "1025"
+      MAIL_SECURITY: none
+      MAIL_FROM: no-reply@e2e.test
+    volumes: ["backup_control:/control", "${E2E_BACKUP_CONFIG:-backup_config}:/config", "backup_data:/backups"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  frontend:
+    image: ghcr.io/${IMAGE_OWNER:-iaramburu}/kladiia-frontend:${FRONTEND_TAG:-e2e-main}
+  admin:
+    image: ghcr.io/${IMAGE_OWNER:-iaramburu}/kladiia-admin:${ADMIN_TAG:-e2e-main}
+  web:
+    image: ghcr.io/${IMAGE_OWNER:-iaramburu}/kladiia-web:${WEB_TAG:-e2e-main}
+
+volumes:
+  backup_config:
+  backup_data:
+  backup_control:

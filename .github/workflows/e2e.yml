@@ -1,0 +1,124 @@
+name: E2E
+run-name: E2E (manual)
+
+# By hand: tick what to run, nothing ticked = everything. It uses the latest images built for the tests.
+# It brings a whole Kladiia up inside the runner (env/compose.yml), tests it and throws it away: one job, as every job of its own would start its own
+# environment and spend its minutes. It never touches a deployed environment.
+on:
+  workflow_dispatch:
+    inputs:
+      auth: { description: "Sign-in and security", type: boolean, default: false }
+      rbac: { description: "Permissions and endpoints", type: boolean, default: false }
+      accounts: { description: "Accounts", type: boolean, default: false }
+      privacy: { description: "Privacy and legal documents", type: boolean, default: false }
+      plans: { description: "Plans, credits and payments", type: boolean, default: false }
+      product: { description: "Design and downloads", type: boolean, default: false }
+      boards: { description: "Boards and stock", type: boolean, default: false }
+      ai: { description: "AI and images", type: boolean, default: false }
+      operations: { description: "Operations of the back office", type: boolean, default: false }
+      backoffice: { description: "Phrase tests", type: boolean, default: false }
+      backups: { description: "Backups and restore", type: boolean, default: false }
+      time: { description: "What happens with time", type: boolean, default: false }
+      web: { description: "Public web", type: boolean, default: false }
+
+concurrency:
+  group: e2e-manual
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  e2e:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CATEGORIES: ${{ toJSON(inputs) }}
+      IMAGE_OWNER: ${{ github.repository_owner }}
+      BACKEND_TAG: e2e-main
+      FRONTEND_TAG: e2e-main
+      ADMIN_TAG: e2e-main
+      WEB_TAG: e2e-main
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version-file: .nvmrc, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - name: Check what was asked for
+        run: |
+          tags=$(jq -r '[to_entries[] | select(.value == true) | .key] | join("|")' <<< "$CATEGORIES")
+          echo "E2E_SUITE=${tags:-all}" >> "$GITHUB_ENV"
+          [ -z "$tags" ] || printf '%s\n' "GREP=@($tags)\\b" >> "$GITHUB_ENV"
+          IMAGE_OWNER="${IMAGE_OWNER,,}"
+          echo "IMAGE_OWNER=$IMAGE_OWNER" >> "$GITHUB_ENV"
+          for tag in "$BACKEND_TAG" "$FRONTEND_TAG" "$ADMIN_TAG" "$WEB_TAG"; do
+            # only images built for the tests: never one that can be deployed to production
+            [[ "$tag" =~ ^e2e-[A-Za-z0-9_.-]+$ ]] || { echo "::error::'$tag' is not an e2e image"; exit 1; }
+          done
+          echo "E2E_IMAGES=backend:$BACKEND_TAG frontend:$FRONTEND_TAG admin:$ADMIN_TAG web:$WEB_TAG" >> "$GITHUB_ENV"
+          secret="E2e-$(openssl rand -hex 24)"
+          echo "::add-mask::$secret"
+          echo "E2E_SECRET=$secret" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # the Keycloak theme and extension, the setup program and the database roles of the same commit as the backend image
+      - name: Find the commit of the backend image
+        run: |
+          image="ghcr.io/$IMAGE_OWNER/kladiia-backend:$BACKEND_TAG"
+          docker pull --quiet "$image"
+          echo "BACKEND_REVISION=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/kladiia-backend
+          ref: ${{ env.BACKEND_REVISION }}
+          token: ${{ secrets.KLADIIA_READ_TOKEN }}
+          path: .backend
+          persist-credentials: false
+      - run: npx playwright install --with-deps chromium
+      - name: Google Drive for the copies (only when the secret exists)
+        env:
+          DRIVE_CONF: ${{ secrets.E2E_DRIVE_RCLONE_CONF }}
+          DRIVE_FOLDER: ${{ vars.E2E_DRIVE_FOLDER || 'kladiia-e2e-backups' }}
+        run: |
+          if [ -n "$DRIVE_CONF" ]; then
+            mkdir -p env/.drive
+            printf '%s\n' "$DRIVE_CONF" > env/.drive/rclone.conf
+            chmod 600 env/.drive/rclone.conf
+            echo "E2E_BACKUP_TARGET=drive:$DRIVE_FOLDER" >> "$GITHUB_ENV"
+          fi
+      - name: Start the throwaway environment
+        env: { BACKEND_DIR: .backend }
+        run: npm run env:up
+      - name: Wait until it answers
+        run: npm run env:wait
+      - name: Run the tests
+        env: { CI: "true" }
+        run: |
+          if [ -n "${GREP:-}" ]; then npx playwright test --grep "$GREP"; else npx playwright test; fi
+      - name: Remove the copies from Google Drive
+        if: ${{ always() }}
+        run: npm run -s env:drive-clean
+      - name: Logs of the environment
+        if: ${{ failure() }}
+        env: { BACKEND_DIR: .backend }
+        run: |
+          mkdir -p test-results
+          BACKEND_DIR="$PWD/.backend" docker compose -f env/compose.yml logs --no-color --tail 500 > test-results/environment.log 2>&1 || true
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: npm run -s summary
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && failure() }}
+        with:
+          name: e2e-report-${{ github.run_attempt }}
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+          if-no-files-found: ignore
