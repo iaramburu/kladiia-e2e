@@ -99,7 +99,7 @@ services:
       fakeai: { condition: service_started }
 
   fakeai:
-    image: node:22-alpine
+    image: node:25-alpine
     command: ["node", "/app/server.mjs"]
     volumes: ["./fakeai:/app:ro"]
     ports: ["127.0.0.1:${E2E_FAKEAI_PORT:-18089}:8089"]
