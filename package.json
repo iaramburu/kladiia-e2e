@@ -16,7 +16,7 @@
     "summary": "node scripts/generate-summary.mjs"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.2",
+    "@playwright/test": "1.66.0",
     "@types/node": "^26.6.11",
     "typescript": "^7.0.2",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
