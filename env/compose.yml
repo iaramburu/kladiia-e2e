@@ -116,14 +116,14 @@ services:
       paddle: { condition: service_started }
 
   fakeai:
-    image: node:22-alpine
+    image: node:26-alpine
     command: ["node", "/app/server.mjs"]
     volumes: ["./fakeai:/app:ro"]
     ports: ["127.0.0.1:${E2E_FAKEAI_PORT:-18089}:8089"]
 
   # Between the backend and the sandbox of Paddle (env/paddle/proxy.mjs)
   paddle:
-    image: node:22-alpine
+    image: node:26-alpine
     command: ["node", "/app/proxy.mjs"]
     environment:
       PADDLE_WEBHOOK_SECRET: ${E2E_PADDLE_WEBHOOK_SECRET:-none}
